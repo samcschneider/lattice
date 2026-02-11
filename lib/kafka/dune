@@ -1,0 +1,7 @@
+(library
+ (name lattice_kafka)
+ (modules kafka_types kafka_codec kafka_record_batch
+          kafka_offset_tracker kafka_server kafka_topic_config)
+ (wrapped false)
+ (libraries lattice unix threads)
+ (foreign_stubs (language c) (names crc32c_stubs) (flags -msse4.2)))

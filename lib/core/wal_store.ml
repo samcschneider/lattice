@@ -342,6 +342,31 @@ module WALShardStore = struct
                end)
     )
 
+  (** Append batch returning all individual HLCs (for Kafka offset tracking). *)
+  let append_batch_hlcs t ~stream_id ~events ?(metadata=[]) () =
+    with_lock t (fun () ->
+      match t.role with
+      | Follower | Recovering -> []
+      | Primary ->
+          if events = [] then []
+          else begin
+            let num_events = List.length events in
+            let entries = List.mapi (fun i (event_type, payload) ->
+              let hlc = Hlc.tick t.clock in
+              let flags =
+                if num_events = 1 then Wal_entry.Flags.single
+                else if i = 0 then Wal_entry.Flags.batch_start
+                else if i = num_events - 1 then Wal_entry.Flags.batch_end
+                else Wal_entry.Flags.normal
+              in
+              ({ Wal_entry.hlc; flags; stream_id; event_type; payload; metadata } : Wal_entry.t)
+            ) events in
+            let offsets = Wal_writer.write_batch t.wal_writer entries in
+            let pairs = List.map2 (fun entry offset -> (entry, offset)) entries offsets in
+            Wal_buffer.add_batch t.buffer pairs;
+            List.map (fun (e : Wal_entry.t) -> e.hlc) entries
+          end)
+
   (** Bulk append events for multiple streams in a single WAL write.
       Uses Wal_writer.write_batch for efficient batching. *)
   let bulk_append t ~stream_events ?(metadata=[]) () =

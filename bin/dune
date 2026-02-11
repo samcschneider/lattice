@@ -1,0 +1,6 @@
+(executable
+ (name lattice_kafka_server)
+ (public_name lattice-kafka-server)
+ (package lattice)
+ (libraries lattice lattice_kafka unix threads)
+ (link_flags -cclib -lz))

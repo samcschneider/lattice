@@ -32,3 +32,8 @@
  (name test_changefeed)
  (libraries lattice lattice_pg str threads)
  (link_flags -cclib -lz))
+
+(executable
+ (name test_kafka)
+ (libraries lattice lattice_kafka)
+ (link_flags -cclib -lz))

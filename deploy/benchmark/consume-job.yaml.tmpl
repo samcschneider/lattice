@@ -1,0 +1,33 @@
+# Template for consume benchmark Job.
+# Replace ${TARGET}, ${BOOTSTRAP}, ${DURATION} before applying.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: consume-${TARGET}
+  namespace: bench-jobs
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bench
+          image: kafka-bench:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - consume
+            - "--bootstrap-servers"
+            - "${BOOTSTRAP}"
+            - "--topic"
+            - "bench"
+            - "--partitions"
+            - "${PARTITIONS}"
+            - "--duration"
+            - "${DURATION}"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"

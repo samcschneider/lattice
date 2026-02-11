@@ -1,0 +1,56 @@
+# Template for produce benchmark Job.
+# Replace ${TARGET}, ${BOOTSTRAP}, ${SCENARIO} before applying.
+#
+# Example:
+#   sed -e 's/${TARGET}/lattice/' \
+#       -e 's/${BOOTSTRAP}/lattice-0.lattice-headless.lattice-bench.svc:9092/' \
+#       -e 's/${SCENARIO}/unbatched/' \
+#       -e 's/${RECORDS}/1000000/' \
+#       -e 's/${RECORD_SIZE}/256/' \
+#       -e 's/${BATCH_SIZE}/1/' \
+#       -e 's/${ACKS}/1/' \
+#       -e 's/${PRODUCERS}/1/' \
+#       -e 's/${PARTITIONS}/6/' \
+#       -e 's/${LINGER_MS}/0/' \
+#       produce-job.yaml.tmpl | kubectl apply -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: produce-${TARGET}-${SCENARIO}
+  namespace: bench-jobs
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bench
+          image: kafka-bench:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - produce
+            - "--bootstrap-servers"
+            - "${BOOTSTRAP}"
+            - "--topic"
+            - "bench"
+            - "--partitions"
+            - "${PARTITIONS}"
+            - "--record-size"
+            - "${RECORD_SIZE}"
+            - "--num-records"
+            - "${RECORDS}"
+            - "--batch-size"
+            - "${BATCH_SIZE}"
+            - "--linger-ms"
+            - "${LINGER_MS}"
+            - "--acks"
+            - "${ACKS}"
+            - "--producers"
+            - "${PRODUCERS}"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"

@@ -1,0 +1,121 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lattice-bench
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lattice-headless
+  namespace: lattice-bench
+  labels:
+    app: lattice
+spec:
+  clusterIP: None
+  selector:
+    app: lattice
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lattice
+  namespace: lattice-bench
+  labels:
+    app: lattice
+spec:
+  type: ClusterIP
+  selector:
+    app: lattice
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lattice-config
+  namespace: lattice-bench
+data:
+  topic: "bench"
+  partitions: "6"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lattice
+  namespace: lattice-bench
+spec:
+  serviceName: lattice-headless
+  replicas: 3
+  selector:
+    matchLabels:
+      app: lattice
+  template:
+    metadata:
+      labels:
+        app: lattice
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: lattice
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: lattice
+          image: lattice-kafka:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9092
+              name: kafka
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /usr/local/bin/lattice-kafka
+          args:
+            - "--port"
+            - "9092"
+            - "--data-dir"
+            - "/data"
+            - "--topic"
+            - "bench"
+            - "--partitions"
+            - "6"
+            - "--node-id"
+            - "$(POD_NAME##*-)"
+            - "--host"
+            - "$(POD_NAME).lattice-headless.lattice-bench.svc.cluster.local"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 5
+            periodSeconds: 10
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi
