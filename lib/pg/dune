@@ -1,0 +1,9 @@
+(library
+ (name lattice_pg)
+ (public_name lattice_pg)
+ (modules pg_target consumer_group event_envelope
+          context_event_bus_store subscription_registry
+          event_delivery event_schema_registry upcaster
+          topic_changefeed pg_migrations)
+ (wrapped false)
+ (libraries lattice lattice_event_bus pgx pgx_unix str unix threads))

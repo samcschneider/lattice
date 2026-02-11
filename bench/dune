@@ -1,0 +1,32 @@
+(executable
+ (name bench_wal)
+ (libraries lattice unix)
+ (link_flags -cclib -lz))
+
+(executable
+ (name bench_hlc)
+ (libraries lattice unix))
+
+(executable
+ (name bench_rocksdb)
+ (libraries lattice unix)
+ (link_flags -cclib -lz))
+
+(executable
+ (name bench_sharded_store)
+ (libraries lattice unix)
+ (link_flags -cclib -lz))
+
+(executable
+ (name bench_crc32)
+ (libraries lattice unix)
+ (link_flags -cclib -lz))
+
+(executable
+ (name bench_wal_buffer)
+ (libraries lattice unix)
+ (link_flags -cclib -lz))
+
+(executable
+ (name bench_runner)
+ (libraries lattice unix))

@@ -1,0 +1,34 @@
+(executable
+ (name test_wal)
+ (libraries lattice))
+
+(executable
+ (name test_sharded_store)
+ (libraries lattice))
+
+(executable
+ (name test_raft)
+ (libraries lattice))
+
+(executable
+ (name test_replication)
+ (libraries lattice))
+
+(executable
+ (name test_event_store)
+ (libraries lattice lattice_pg str)
+ (link_flags -cclib -lz))
+
+(executable
+ (name test_event_envelope)
+ (libraries lattice lattice_pg str))
+
+(executable
+ (name test_consumer_group)
+ (libraries lattice lattice_pg str)
+ (link_flags -cclib -lz))
+
+(executable
+ (name test_changefeed)
+ (libraries lattice lattice_pg str threads)
+ (link_flags -cclib -lz))

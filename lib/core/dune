@@ -1,0 +1,13 @@
+(library
+ (name lattice)
+ (public_name lattice)
+ (modules hlc rocksdb_ffi sharded_store event_store
+          wal_entry wal_segment wal_writer wal_buffer wal_store
+          wal_replication
+          raft_types raft_effects raft_node
+          cluster cluster_metadata
+          actor_router
+          changefeed resolved projection)
+ (wrapped false)
+ (libraries bigarray unix threads ctypes ctypes-foreign str)
+ (c_library_flags -lrocksdb -lz))

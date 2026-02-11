@@ -1,0 +1,5 @@
+(library
+ (name lattice_event_bus)
+ (public_name lattice_event_bus)
+ (modules cloud_events topics subscriptions event_bus)
+ (libraries str yojson unix))
