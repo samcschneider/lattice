@@ -145,16 +145,17 @@ let append_batch t (entries : Wal_entry.t list) : int64 list =
   | Active ->
       let fd = ensure_write_fd t in
 
-      (* Encode all entries *)
-      let encoded = List.map Wal_entry.encode entries in
-      let total_size = List.fold_left (fun acc b -> acc + Bytes.length b) 0 encoded in
+      (* Pre-calculate total size, then encode directly into one buffer *)
+      let total_size = List.fold_left (fun acc e ->
+        acc + Wal_entry.encoded_size e
+      ) 0 entries in
       let buf = Bytes.create total_size in
       let offsets = ref [] in
-      let _ = List.fold_left (fun pos data ->
+      let _ = List.fold_left (fun pos entry ->
         offsets := Int64.add t.size (Int64.of_int pos) :: !offsets;
-        Bytes.blit data 0 buf pos (Bytes.length data);
-        pos + Bytes.length data
-      ) 0 encoded in
+        let written = Wal_entry.encode_into entry buf pos in
+        pos + written
+      ) 0 entries in
 
       let data_str = Bytes.to_string buf in
       let written = Unix.write_substring fd data_str 0 (String.length data_str) in

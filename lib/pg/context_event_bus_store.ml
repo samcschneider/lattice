@@ -72,7 +72,7 @@ let append conn ~topic ~envelope =
   ensure_topic_table conn ~topic;
   let schema = Pg_target.escape_identifier topic.EE.context in
   let table = Pg_target.escape_identifier (EE.topic_table_name topic) in
-  let hlc_ts = envelope.EE.time.Hlc.wall_ms in
+  let hlc_ts = Hlc.box_int64 envelope.EE.time.Hlc.wall_ms in
   let hlc_counter = envelope.EE.time.Hlc.logical in
   let hlc_node = string_of_int envelope.EE.time.Hlc.node_id in
   let envelope_json = EE.to_json envelope in
@@ -102,7 +102,7 @@ let append_batch conn ~topic ~envelopes =
     Pg_target.with_context_transaction conn ~context_name:topic.EE.context (fun txn ->
       List.map (fun envelope ->
         let table = Pg_target.escape_identifier (EE.topic_table_name topic) in
-        let hlc_ts = envelope.EE.time.Hlc.wall_ms in
+        let hlc_ts = Hlc.box_int64 envelope.EE.time.Hlc.wall_ms in
         let hlc_counter = envelope.EE.time.Hlc.logical in
         let hlc_node = string_of_int envelope.EE.time.Hlc.node_id in
         let envelope_json = EE.to_json envelope in
@@ -144,7 +144,7 @@ let parse_stored_event row =
       let created_at = Pg_target.Value.to_string created_val |> Option.value ~default:"" in
       let envelope = EE.of_json envelope_json in
       (* Override envelope time with stored HLC values for accuracy *)
-      let envelope = { envelope with time = { Hlc.wall_ms = hlc_ts; logical = hlc_counter; node_id = hlc_node } } in
+      let envelope = { envelope with time = { Hlc.wall_ms = Hlc.unbox_int64 hlc_ts; logical = hlc_counter; node_id = hlc_node } } in
       Some { seq; hlc_ts; envelope; created_at }
   | _ -> None
 

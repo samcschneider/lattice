@@ -139,7 +139,7 @@ let test_json_roundtrip () =
   assert (parsed.source = original.source);
   assert (parsed.type_ = original.type_);
   assert (parsed.type_version = original.type_version);
-  assert (parsed.time.Hlc.wall_ms = original.time.Hlc.wall_ms);
+  assert (Hlc.box_int64 parsed.time.Hlc.wall_ms = Hlc.box_int64 original.time.Hlc.wall_ms);
   assert (parsed.time.Hlc.logical = original.time.Hlc.logical);
   assert (parsed.time.Hlc.node_id = original.time.Hlc.node_id);
   (* Data should be preserved *)

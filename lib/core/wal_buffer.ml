@@ -5,9 +5,11 @@
     without waiting for the async RocksDB flush.
 *)
 
+external unbox_int64 : (int64[@local_opt]) -> int64# = "%unbox_int64"
+
 type buffered_event = {
   entry: Wal_entry.t;
-  wal_offset: int64;  (* offset in WAL segment *)
+  wal_offset: int64#;  (* offset in WAL segment, unboxed *)
 }
 
 type t = {
@@ -34,7 +36,7 @@ let create () : t = {
 (* Add an event to the buffer after WAL write *)
 let add t ~entry ~wal_offset : unit =
   Mutex.lock t.lock;
-  let event = { entry; wal_offset } in
+  let event = { entry; wal_offset = unbox_int64 wal_offset } in
 
   (* Add to stream index - prepend (events come in HLC order anyway) *)
   let stream_events = match Hashtbl.find_opt t.by_stream entry.Wal_entry.stream_id with
@@ -58,7 +60,7 @@ let add_batch t (events : (Wal_entry.t * int64) list) : unit =
     (* Group events by stream for efficient hashtable updates *)
     let by_stream = Hashtbl.create 16 in
     List.iter (fun (entry, wal_offset) ->
-      let event = { entry; wal_offset } in
+      let event = { entry; wal_offset = unbox_int64 wal_offset } in
       let stream_id = entry.Wal_entry.stream_id in
       let existing = match Hashtbl.find_opt by_stream stream_id with
         | Some lst -> lst

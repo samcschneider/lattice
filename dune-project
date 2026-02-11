@@ -5,9 +5,7 @@
  (name lattice)
  (synopsis "Distributed messaging infrastructure: WAL, RocksDB, HLC, Raft, clustering")
  (depends
-  (ocaml (>= 5.0))
-  ctypes
-  ctypes-foreign))
+  (ocaml (>= 5.0))))
 
 (package
  (name lattice_pg)

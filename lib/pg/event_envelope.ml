@@ -204,7 +204,7 @@ let to_json env =
     (escape_json_string env.source)
     (escape_json_string env.type_)
     (escape_json_string env.type_version)
-    env.time.Hlc.wall_ms
+    (Hlc.box_int64 env.time.Hlc.wall_ms)
     env.time.Hlc.logical
     env.time.Hlc.node_id
     env.data  (* data is already JSON, don't escape *)
@@ -354,7 +354,7 @@ let of_json json =
   let node_id = extract_int json "time_node_id" |> Option.value ~default:0 in
   let data = extract_data json |> Option.value ~default:"{}" in
   let metadata = extract_metadata json in
-  let time = { Hlc.wall_ms; logical; node_id } in
+  let time = { Hlc.wall_ms = Hlc.unbox_int64 wall_ms; logical; node_id } in
   {
     id;
     source;

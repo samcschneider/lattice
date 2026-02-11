@@ -16,19 +16,9 @@
         each pair: 2 bytes key_len + key + 2 bytes val_len + val
 *)
 
-open Ctypes
-open Foreign
-
-(* CRC32 via zlib *)
-let zlib_crc32 =
-  foreign "crc32" (ulong @-> ptr char @-> uint @-> returning ulong)
-
-let compute_crc32 (data : string) : int32 =
-  let ptr = coerce string (ptr char) data in
-  let len = Unsigned.UInt.of_int (String.length data) in
-  let initial = Unsigned.ULong.of_int 0 in
-  let result = zlib_crc32 initial ptr len in
-  Int32.of_int (Unsigned.ULong.to_int result)
+(* CRC32 via zlib — direct C stubs *)
+external compute_crc32 : string -> int32 = "lattice_crc32"
+external compute_crc32_bytes : bytes -> int -> int -> int32 = "lattice_crc32_bytes"
 
 (* Entry flags *)
 module Flags = struct
@@ -118,12 +108,70 @@ let encode entry : bytes =
   (* Now fill in length *)
   Bytes.set_int32_le buf 0 (Int32.of_int total_sz);
 
-  (* Compute CRC32 over everything after the crc32 field *)
-  let crc_data = Bytes.sub_string buf (crc_pos + 4) (total_sz - crc_pos - 4) in
-  let crc = compute_crc32 crc_data in
+  (* Compute CRC32 over everything after the crc32 field — no sub_string *)
+  let crc = compute_crc32_bytes buf (crc_pos + 4) (total_sz - crc_pos - 4) in
   Bytes.set_int32_le buf crc_pos crc;
 
   buf
+
+(* Encode directly into a pre-allocated buffer at the given offset.
+   Returns the number of bytes written (= encoded_size entry). *)
+let encode_into entry (dst : bytes) (off : int) : int =
+  let body_sz = body_size entry in
+  let total_sz = header_size + body_sz in
+
+  let pos = ref (off + 4) in  (* skip length field *)
+  let crc_pos = !pos in
+  pos := !pos + 4;            (* skip crc32 field *)
+
+  (* HLC (8 bytes) *)
+  Bytes.set_int64_le dst !pos (Hlc.to_int64 entry.hlc);
+  pos := !pos + 8;
+
+  (* Flags (1 byte) *)
+  Bytes.set_uint8 dst !pos entry.flags;
+  pos := !pos + 1;
+
+  (* Stream ID *)
+  Bytes.set_uint16_le dst !pos (String.length entry.stream_id);
+  pos := !pos + 2;
+  Bytes.blit_string entry.stream_id 0 dst !pos (String.length entry.stream_id);
+  pos := !pos + String.length entry.stream_id;
+
+  (* Event type *)
+  Bytes.set_uint16_le dst !pos (String.length entry.event_type);
+  pos := !pos + 2;
+  Bytes.blit_string entry.event_type 0 dst !pos (String.length entry.event_type);
+  pos := !pos + String.length entry.event_type;
+
+  (* Payload *)
+  Bytes.set_int32_le dst !pos (Int32.of_int (Bytes.length entry.payload));
+  pos := !pos + 4;
+  Bytes.blit entry.payload 0 dst !pos (Bytes.length entry.payload);
+  pos := !pos + Bytes.length entry.payload;
+
+  (* Metadata *)
+  Bytes.set_uint16_le dst !pos (List.length entry.metadata);
+  pos := !pos + 2;
+  List.iter (fun (k, v) ->
+    Bytes.set_uint16_le dst !pos (String.length k);
+    pos := !pos + 2;
+    Bytes.blit_string k 0 dst !pos (String.length k);
+    pos := !pos + String.length k;
+    Bytes.set_uint16_le dst !pos (String.length v);
+    pos := !pos + 2;
+    Bytes.blit_string v 0 dst !pos (String.length v);
+    pos := !pos + String.length v;
+  ) entry.metadata;
+
+  (* Fill in length *)
+  Bytes.set_int32_le dst off (Int32.of_int total_sz);
+
+  (* CRC32 over everything after the crc32 field *)
+  let crc = compute_crc32_bytes dst (crc_pos + 4) (total_sz - 8) in
+  Bytes.set_int32_le dst crc_pos crc;
+
+  total_sz
 
 (* Decode result *)
 type decode_result =
@@ -147,10 +195,9 @@ let decode ?(node_id=0) (data : bytes) ~(offset : int) : decode_result =
     else if available < entry_len then
       Incomplete
     else begin
-      (* Read and verify CRC *)
+      (* Read and verify CRC — use compute_crc32_bytes to avoid sub_string *)
       let stored_crc = Bytes.get_int32_le data (offset + 4) in
-      let crc_data = Bytes.sub_string data (offset + 8) (entry_len - 8) in
-      let computed_crc = compute_crc32 crc_data in
+      let computed_crc = compute_crc32_bytes data (offset + 8) (entry_len - 8) in
 
       if stored_crc <> computed_crc then
         Corrupted (Printf.sprintf "CRC mismatch: stored=%ld computed=%ld"

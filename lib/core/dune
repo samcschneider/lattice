@@ -9,5 +9,6 @@
           actor_router
           changefeed resolved projection)
  (wrapped false)
- (libraries bigarray unix threads ctypes ctypes-foreign str)
+ (libraries bigarray unix threads str)
+ (foreign_stubs (language c) (names rocksdb_stubs crc32_stubs))
  (c_library_flags -lrocksdb -lz))
