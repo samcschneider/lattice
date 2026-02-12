@@ -123,18 +123,20 @@ module WALShardStore = struct
       sync_mode;
     }
 
-  (* Background flush thread *)
+  (* Background flush thread — flushes continuously when buffer has data,
+     sleeps briefly when idle. *)
   let flush_thread_fn t =
-    let flush_interval_ms = 1000 in  (* flush every second *)
-    let batch_size = 1000 in
+    let batch_size = 50000 in
 
     while t.running do
-      Thread.delay (float_of_int flush_interval_ms /. 1000.0);
-
-      if t.running && not (Wal_buffer.is_empty t.buffer) then begin
+      if Wal_buffer.is_empty t.buffer then
+        Thread.delay 0.05  (* 50ms idle sleep *)
+      else begin
         let to_flush = Wal_buffer.drain_up_to t.buffer ~limit:batch_size in
-        if to_flush <> [] then begin
-          Mutex.lock t.lock;
+        if to_flush = [] then Thread.delay 0.01
+        else begin
+          (* Build WriteBatch without holding the WAL store lock — all
+             inputs (to_flush) are local and RocksDB is thread-safe. *)
           let batch = Rocksdb_ffi.WriteBatch.create () in
           let max_hlc = ref None in
 
@@ -174,15 +176,17 @@ module WALShardStore = struct
                  ~value:(serialize_hlc hlc)
            | None -> ());
 
+          (* RocksDB is internally thread-safe — no need for t.lock here.
+             The flush thread only touches t.db; the produce path only
+             touches t.wal_writer and t.clock. Holding t.lock here would
+             block the produce path for the duration of each RocksDB write. *)
           Rocksdb_ffi.DB.write t.db batch;
           Rocksdb_ffi.WriteBatch.destroy batch;
 
-          (* Mark as flushed in buffer with max HLC *)
+          (* Mark as flushed in buffer (uses buffer's own lock) *)
           (match !max_hlc with
            | Some hlc -> ignore (Wal_buffer.mark_flushed t.buffer ~up_to_hlc:hlc)
-           | None -> ());
-
-          Mutex.unlock t.lock
+           | None -> ())
         end
       end
     done
@@ -342,8 +346,10 @@ module WALShardStore = struct
                end)
     )
 
-  (** Append batch returning all individual HLCs (for Kafka offset tracking). *)
-  let append_batch_hlcs t ~stream_id ~events ?(metadata=[]) () =
+  (** Append batch returning all individual HLCs (for Kafka offset tracking).
+      ~queue_only:true skips the by_stream buffer index — use when caller
+      has a separate read cache (e.g., ring buffer). *)
+  let append_batch_hlcs t ~stream_id ~events ?(metadata=[]) ?(queue_only=false) () =
     with_lock t (fun () ->
       match t.role with
       | Follower | Recovering -> []
@@ -363,7 +369,10 @@ module WALShardStore = struct
             ) events in
             let offsets = Wal_writer.write_batch t.wal_writer entries in
             let pairs = List.map2 (fun entry offset -> (entry, offset)) entries offsets in
-            Wal_buffer.add_batch t.buffer pairs;
+            if queue_only then
+              Wal_buffer.add_batch_queue_only t.buffer pairs
+            else
+              Wal_buffer.add_batch t.buffer pairs;
             List.map (fun (e : Wal_entry.t) -> e.hlc) entries
           end)
 
@@ -532,6 +541,63 @@ module WALShardStore = struct
           metadata = r.metadata;
         }) records
     | ReadError _ -> []
+
+  (** Fast batch read by exact HLC keys — bypasses prefix scan/merge/dedup.
+      Returns payloads in the same order as the input HLCs.
+      Checks buffer first, then RocksDB for misses, all under one lock
+      to avoid race with the flush thread. *)
+  let read_payloads_by_hlcs t ~stream_id (hlcs : Hlc.t array) : bytes array =
+    let n = Array.length hlcs in
+    let results = Array.make n Bytes.empty in
+    if n = 0 then results
+    else begin
+      (* Phase 1: Check buffer first (before flush can drain it) *)
+      let hlc_keys = Array.map Hlc.to_int64 hlcs in
+      Wal_buffer.lookup_payloads_by_hlc t.buffer ~stream_id hlc_keys results;
+      (* Phase 2: RocksDB for any misses *)
+      let has_misses = ref false in
+      for i = 0 to n - 1 do
+        if results.(i) == Bytes.empty && Bytes.length results.(i) = 0 then
+          has_misses := true
+      done;
+      if !has_misses then
+        with_lock t (fun () ->
+          (* Use iterator for efficient sequential scan instead of individual gets.
+             The HLCs are in monotonically increasing order, so we can seek once
+             and iterate forward, matching by key. *)
+          let iter = Rocksdb_ffi.DB.create_iterator t.db in
+          (* Build wanted set for O(1) lookup *)
+          let wanted = Hashtbl.create n in
+          for i = 0 to n - 1 do
+            if results.(i) == Bytes.empty && Bytes.length results.(i) = 0 then
+              Hashtbl.replace wanted (stream_key stream_id hlcs.(i)) i
+          done;
+          let first_key = stream_key stream_id hlcs.(0) in
+          let prefix = Printf.sprintf "stream:%s:" stream_id in
+          let prefix_len = String.length prefix in
+          Rocksdb_ffi.Iterator.seek iter first_key;
+          while Rocksdb_ffi.Iterator.is_valid iter do
+            let key = Rocksdb_ffi.Iterator.key iter in
+            if String.length key >= prefix_len &&
+               String.sub key 0 prefix_len = prefix then begin
+              (match Hashtbl.find_opt wanted key with
+               | Some idx ->
+                 let data = Rocksdb_ffi.Iterator.value iter in
+                 let record = deserialize_event ~stream_id ~hlc:hlcs.(idx) data in
+                 results.(idx) <- record.payload;
+                 Hashtbl.remove wanted key
+               | None -> ());
+              if Hashtbl.length wanted = 0 then
+                Rocksdb_ffi.Iterator.seek iter "stream:\xff"  (* force past all stream keys *)
+              else
+                Rocksdb_ffi.Iterator.next iter
+            end else
+              Rocksdb_ffi.Iterator.seek iter "stream:\xff"
+          done;
+          Rocksdb_ffi.Iterator.destroy iter
+        );
+      results
+    end
 
   let get_role t = t.role
   let set_role t role = t.role <- role

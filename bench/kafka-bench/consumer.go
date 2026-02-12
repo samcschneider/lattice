@@ -23,7 +23,8 @@ func runConsume(cfg ConsumeConfig) {
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumePartitions(partitions),
-		kgo.FetchMaxBytes(1 << 20), // 1MB
+		kgo.FetchMaxBytes(1 << 20),           // 1MB overall
+		kgo.FetchMaxPartitionBytes(1 << 20),  // 1MB per partition
 		kgo.FetchMaxWait(500 * time.Millisecond),
 	}
 

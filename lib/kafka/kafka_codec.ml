@@ -128,6 +128,10 @@ module Enc = struct
   let to_bytes t = Bytes.sub t.buf 0 t.pos
   let to_string t = Bytes.sub_string t.buf 0 t.pos
 
+  (* Access the internal buffer directly — avoids copy.
+     Returns (buf, len). Valid data is buf[0..len-1]. *)
+  let contents t = (t.buf, t.pos)
+
   (* Write the 4-byte size-prefixed framed message *)
   let with_size_prefix t f =
     (* Reserve 4 bytes for size *)
@@ -521,10 +525,38 @@ let read_framed buf ~off ~len =
     else Some (Bytes.sub buf (off + 4) msg_len, 4 + msg_len)
   end
 
+(** Estimate encoded size for pre-allocating the encoder buffer.
+    Prevents repeated buffer doublings for large fetch responses. *)
+let estimate_response_size = function
+  | FetchResp r ->
+    let data_size = List.fold_left (fun acc ftrs ->
+      List.fold_left (fun acc fprs ->
+        acc + Bytes.length fprs.fprs_record_batches + 40
+      ) acc ftrs.ftrs_partitions
+    ) 256 r.fr_responses in
+    data_size
+  | _ -> 4096
+
 (** Encode a response with size prefix framing. *)
 let encode_framed_response ?(api_version=0) correlation_id resp =
-  let enc = Enc.create () in
+  let capacity = estimate_response_size resp in
+  let enc = Enc.create ~capacity () in
   Enc.with_size_prefix enc (fun () ->
     encode_response enc ~api_version correlation_id resp
   );
   Enc.to_bytes enc
+
+(** Encode directly into a Cstruct at [cs_off]. Returns bytes written.
+    Avoids an intermediate copy vs encode_framed_response + blit. *)
+let encode_framed_response_into_cstruct ?(api_version=0) correlation_id resp cs cs_off cs_len =
+  let capacity = estimate_response_size resp in
+  let enc = Enc.create ~capacity () in
+  Enc.with_size_prefix enc (fun () ->
+    encode_response enc ~api_version correlation_id resp
+  );
+  let (buf, len) = Enc.contents enc in
+  if cs_off + len > cs_len then -1  (* doesn't fit *)
+  else begin
+    Cstruct.blit_from_bytes buf 0 cs cs_off len;
+    len
+  end
