@@ -1,0 +1,9 @@
+[
+{"mode":"consume","target":"kafka-kafka-bootstrap.kafka-bench.svc:9092","records":100000,"duration_sec":10.000234891,"records_per_sec":9999.76511451725,"mb_per_sec":2.441348904911438}
+,
+{"mode":"produce","target":"kafka-kafka-bootstrap.kafka-bench.svc:9092","records":100000,"duration_sec":0.849396073,"records_per_sec":117730.7067677013,"mb_per_sec":28.742848331958324,"latency_p50_us":365823,"latency_p95_us":642047,"latency_p99_us":713215,"latency_p999_us":739327}
+,
+{"mode":"consume","target":"lattice-0.lattice-headless.lattice-bench.svc:9092","records":100000,"duration_sec":10.000075797,"records_per_sec":9999.924203574516,"mb_per_sec":2.4413877450133095}
+,
+{"mode":"produce","target":"lattice-0.lattice-headless.lattice-bench.svc:9092","records":100000,"duration_sec":0.308818288,"records_per_sec":323815.0196597165,"mb_per_sec":79.05640128411048,"latency_p50_us":83007,"latency_p95_us":165503,"latency_p99_us":194175,"latency_p999_us":197631}
+]

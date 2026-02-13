@@ -201,6 +201,13 @@ module Dec = struct
     t.pos <- t.pos + n;
     b
 
+  (** Zero-copy variant: returns (buf, off, len) view without copying. *)
+  let raw_bytes_view t n =
+    check t n;
+    let off = t.pos in
+    t.pos <- t.pos + n;
+    (t.buf, off, n)
+
   let raw_string t n =
     check t n;
     let s = Bytes.sub_string t.buf t.pos n in
@@ -370,11 +377,14 @@ let decode_produce_request dec =
       let ppd_partition = Dec.int32 dec in
       (* Record set is length-prefixed as int32 + raw bytes *)
       let batch_len = Int32.to_int (Dec.int32 dec) in
-      let ppd_record_batch =
-        if batch_len < 0 then Bytes.empty
-        else Dec.raw_bytes dec batch_len
-      in
-      { ppd_partition; ppd_record_batch }
+      if batch_len < 0 then
+        { ppd_partition; ppd_batch_buf = Bytes.empty;
+          ppd_batch_off = 0; ppd_batch_len = 0 }
+      else begin
+        let (buf, off, len) = Dec.raw_bytes_view dec batch_len in
+        { ppd_partition; ppd_batch_buf = buf;
+          ppd_batch_off = off; ppd_batch_len = len }
+      end
     ) in
     { ptd_topic; ptd_partitions }
   ) in
@@ -523,6 +533,17 @@ let read_framed buf ~off ~len =
     if msg_len < 0 then None
     else if len < 4 + msg_len then None
     else Some (Bytes.sub buf (off + 4) msg_len, 4 + msg_len)
+  end
+
+(** Zero-copy variant: returns (payload_off, payload_len, total_consumed)
+    as a view into the existing buffer — no Bytes.sub. *)
+let read_framed_view buf ~off ~len =
+  if len < 4 then None
+  else begin
+    let msg_len = Int32.to_int (Bytes.get_int32_be buf off) in
+    if msg_len < 0 then None
+    else if len < 4 + msg_len then None
+    else Some (off + 4, msg_len, 4 + msg_len)
   end
 
 (** Estimate encoded size for pre-allocating the encoder buffer.

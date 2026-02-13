@@ -16,6 +16,16 @@ import (
 func runProduce(cfg ProduceConfig) {
 	brokers := strings.Split(cfg.Brokers, ",")
 
+	// Batch-size sanity check: franz-go treats BatchSize as max bytes per batch.
+	// If it's smaller than a single record + framing overhead, no records will fit.
+	minBatch := cfg.RecordSize + 512
+	if cfg.BatchSize < minBatch {
+		fmt.Printf("WARNING: --batch-size %d is too small for --record-size %d (need >= %d bytes for record + RecordBatch framing)\n",
+			cfg.BatchSize, cfg.RecordSize, minBatch)
+		fmt.Printf("  Note: --batch-size is bytes (not record count). Clamping to %d.\n", minBatch)
+		cfg.BatchSize = minBatch
+	}
+
 	// Pre-generate payload
 	payload := make([]byte, cfg.RecordSize)
 	rand.Read(payload)

@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lattice
+  namespace: lattice-bench
+spec:
+  serviceName: lattice-headless
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      app: lattice-cluster
+  template:
+    metadata:
+      labels:
+        app: lattice-cluster
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: lattice
+          image: europe-west2-docker.pkg.dev/test-cluster-485019/lattice-bench/lattice-kafka:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 9092
+              name: kafka
+            - containerPort: 7000
+              name: cluster
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: LATTICE_SERVICE_NAME
+              value: "lattice-headless"
+            - name: LATTICE_NAMESPACE
+              value: "lattice-bench"
+            - name: LATTICE_EXPECTED_REPLICAS
+              value: "3"
+            - name: LATTICE_PARTITIONS
+              value: "6"
+            - name: LATTICE_REPLICATION_FACTOR
+              value: "2"
+            - name: LATTICE_TOPIC
+              value: "bench"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "2Gi"
+            limits:
+              # No CPU limit — io_uring needs burst capacity
+              memory: "4Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 7000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 50Gi

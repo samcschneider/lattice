@@ -1,0 +1,1 @@
+{"mode":"consume","target":"lattice-0.lattice-headless.lattice-bench.svc:9092","records":100000,"duration_sec":10.000075797,"records_per_sec":9999.924203574516,"mb_per_sec":2.4413877450133095}

@@ -71,7 +71,9 @@ type metadata_response = {
 
 type produce_partition_data = {
   ppd_partition: int32;
-  ppd_record_batch: bytes;  (* raw RecordBatch bytes *)
+  ppd_batch_buf: bytes;  (* buffer containing raw RecordBatch — may be shared *)
+  ppd_batch_off: int;    (* offset into ppd_batch_buf *)
+  ppd_batch_len: int;    (* length of RecordBatch *)
 }
 
 type produce_topic_data = {

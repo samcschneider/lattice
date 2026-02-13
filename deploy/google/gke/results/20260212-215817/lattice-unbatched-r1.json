@@ -1,0 +1,1 @@
+{"mode":"produce","target":"lattice-0.lattice-headless.lattice-bench.svc:9092","records":0,"duration_sec":0.000343092,"records_per_sec":0,"mb_per_sec":0,"latency_p50_us":0,"latency_p95_us":0,"latency_p99_us":0,"latency_p999_us":0}

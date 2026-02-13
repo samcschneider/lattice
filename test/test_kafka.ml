@@ -193,8 +193,8 @@ let test_produce_request () =
      let pd = List.hd td.ptd_partitions in
      check "partition=0" (pd.ppd_partition = 0l);
      (* Decode the record batch from the request *)
-     let rb = Kafka_record_batch.decode pd.ppd_record_batch
-       ~off:0 ~len:(Bytes.length pd.ppd_record_batch) in
+     let rb = Kafka_record_batch.decode pd.ppd_batch_buf
+       ~off:pd.ppd_batch_off ~len:pd.ppd_batch_len in
      check "1 record" (List.length rb.records = 1);
      let v = (List.hd rb.records).value in
      check "value=hello kafka" (v = Some (Bytes.of_string "hello kafka"))

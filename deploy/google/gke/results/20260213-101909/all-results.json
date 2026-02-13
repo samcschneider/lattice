@@ -1,0 +1,5 @@
+[
+{"mode":"consume","target":"lattice-0.lattice-headless.lattice-bench.svc:9092","records":99512,"duration_sec":30.000447497,"records_per_sec":3317.0171881586452,"mb_per_sec":0.8098186494527942}
+,
+{"mode":"produce","target":"lattice-0.lattice-headless.lattice-bench.svc:9092","records":100000,"duration_sec":0.432437317,"records_per_sec":231247.38793067666,"mb_per_sec":56.45688181901286,"latency_p50_us":84671,"latency_p95_us":270591,"latency_p99_us":304895,"latency_p999_us":313343}
+]

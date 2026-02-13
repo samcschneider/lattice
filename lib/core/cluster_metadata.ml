@@ -70,6 +70,10 @@ type t = {
 
   (* Configuration *)
   mutable num_shards: int;
+
+  (* Virtual shard mapping: virtual_shard_id -> physical_partition_id.
+     65536 entries. Initially many-to-one mapping. *)
+  mutable virtual_shard_mapping: int array;
 }
 
 (** Commands that modify cluster metadata *)
@@ -90,17 +94,28 @@ type command =
   | ReleaseProjection of projection_name
   | UpdateProjectionCheckpoint of projection_name * int64
 
+  (* ISR management *)
+  | UpdateISR of shard_id * node_id list
+
+  (* Virtual shard mapping (schema for future shard splitting) *)
+  | UpdateVirtualShardMapping of int array  (* virtual_shard -> physical_partition *)
+
   (* Schema management *)
   | RegisterSchema of schema_info
 
 (** Create empty cluster metadata *)
-let create ?(num_shards=64) () = {
-  shards = Hashtbl.create num_shards;
-  projections = Hashtbl.create 16;
-  nodes = Hashtbl.create 8;
-  schemas = Hashtbl.create 32;
-  num_shards;
-}
+let virtual_shard_count = 65536
+
+let create ?(num_shards=64) () =
+  let mapping = Array.init virtual_shard_count (fun v -> v mod num_shards) in
+  {
+    shards = Hashtbl.create num_shards;
+    projections = Hashtbl.create 16;
+    nodes = Hashtbl.create 8;
+    schemas = Hashtbl.create 32;
+    num_shards;
+    virtual_shard_mapping = mapping;
+  }
 
 (** Apply a command to the state machine *)
 let apply state cmd =
@@ -168,6 +183,16 @@ let apply state cmd =
            Hashtbl.replace state.projections name { assignment with checkpoint_hlc = hlc }
        | None -> ())
 
+  | UpdateISR (shard_id, isr) ->
+      (match Hashtbl.find_opt state.shards shard_id with
+       | Some assignment ->
+           Hashtbl.replace state.shards shard_id { assignment with replicas = isr }
+       | None -> ())
+
+  | UpdateVirtualShardMapping mapping ->
+      if Array.length mapping = virtual_shard_count then
+        state.virtual_shard_mapping <- mapping
+
   | RegisterSchema info ->
       let versions = match Hashtbl.find_opt state.schemas info.event_type with
         | Some existing -> info :: existing
@@ -210,6 +235,12 @@ let shard_for_stream state stream_id =
 let get_stream_owner state stream_id =
   let shard_id = shard_for_stream state stream_id in
   get_shard_owner state shard_id
+
+(** Map a key to a physical partition via virtual shard space *)
+let physical_partition_for_key state key =
+  let hash = Hashtbl.hash key in
+  let virtual_shard = hash mod virtual_shard_count in
+  state.virtual_shard_mapping.(virtual_shard)
 
 (** Rebalance shards across active nodes *)
 let compute_rebalance state =
@@ -267,6 +298,13 @@ let command_to_json cmd =
   | UpdateProjectionCheckpoint (name, hlc) ->
       Printf.sprintf {|{"cmd":"UpdateProjectionCheckpoint","name":"%s","hlc":%Ld}|}
         name hlc
+  | UpdateISR (shard_id, isr) ->
+      let isr_str = String.concat "," (List.map (fun id ->
+        Printf.sprintf {|"%s"|} id) isr) in
+      Printf.sprintf {|{"cmd":"UpdateISR","shard_id":%d,"isr":[%s]}|}
+        shard_id isr_str
+  | UpdateVirtualShardMapping _mapping ->
+      {|{"cmd":"UpdateVirtualShardMapping"}|}
   | RegisterSchema info ->
       Printf.sprintf {|{"cmd":"RegisterSchema","event_type":"%s","version":%d,"schema":%s}|}
         info.event_type info.version info.schema_json

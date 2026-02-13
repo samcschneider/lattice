@@ -1,0 +1,1 @@
+{"mode":"consume","target":"kafka-kafka-bootstrap.kafka-bench.svc:9092","records":100000,"duration_sec":10.000234891,"records_per_sec":9999.76511451725,"mb_per_sec":2.441348904911438}

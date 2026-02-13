@@ -37,3 +37,13 @@
  (name test_kafka)
  (libraries lattice lattice_kafka)
  (link_flags -cclib -lz))
+
+(executable
+ (name test_kafka_replication)
+ (libraries lattice lattice_kafka unix)
+ (link_flags -cclib -lz))
+
+(executable
+ (name test_deferred_produce)
+ (libraries lattice lattice_kafka unix)
+ (link_flags -cclib -lz))

@@ -86,6 +86,10 @@ type cluster_message =
   | ReplicationMessage of {
       msg: Wal_replication.replication_message;
     }
+  | RawBatchReplicationMessage of {
+      from_node: node_id;
+      msg: Wal_replication.replication_message;
+    }
   (* Raft consensus messages *)
   | RaftRequestVote of {
       from_node: node_id;
@@ -118,6 +122,7 @@ module Proto = struct
   let tag_leave = 0x14
   let tag_shard_update = 0x15
   let tag_replication = 0x20
+  let tag_raw_batch_replication = 0x21
   (* Raft message tags *)
   let tag_raft_request_vote = 0x30
   let tag_raft_request_vote_resp = 0x31
@@ -216,6 +221,11 @@ module Proto = struct
          Buffer.add_uint8 buf tag_replication;
          Buffer.add_string buf (Wal_replication.Proto.encode_message msg)
 
+     | RawBatchReplicationMessage { from_node; msg } ->
+         Buffer.add_uint8 buf tag_raw_batch_replication;
+         Buffer.add_int32_le buf (Int32.of_int from_node);
+         Buffer.add_string buf (Wal_replication.Proto.encode_message msg)
+
      | RaftRequestVote { from_node; req } ->
          Buffer.add_uint8 buf tag_raft_request_vote;
          Buffer.add_int32_le buf (Int32.of_int from_node);
@@ -290,6 +300,13 @@ module Proto = struct
         let msg = Wal_replication.Proto.decode_message ~node_id repl_data in
         ReplicationMessage { msg }
 
+    | t when t = tag_raw_batch_replication ->
+        let from_node = Int32.to_int (Bytes.get_int32_le buf !pos) in
+        pos := !pos + 4;
+        let repl_data = Bytes.sub_string buf !pos (Bytes.length buf - !pos) in
+        let msg = Wal_replication.Proto.decode_message ~node_id repl_data in
+        RawBatchReplicationMessage { from_node; msg }
+
     | t when t = tag_raft_request_vote ->
         let from_node = Int32.to_int (Bytes.get_int32_le buf !pos) in
         pos := !pos + 4;
@@ -349,20 +366,28 @@ end
 
 (* Connection to another node *)
 module Connection = struct
+  type conn_state = Disconnected | Connecting | Connected
+
   type t = {
     node_id: node_id;
     addr: node_addr;
     mutable socket: Unix.file_descr option;
-    mutable connected: bool;
+    mutable conn_state: conn_state;
     lock: Mutex.t;
+    send_buf: Buffer.t;
+    mutable pending_send: string option;  (* current string being written *)
+    mutable send_offset: int;             (* bytes already flushed from pending_send *)
   }
 
   let create ~node_id ~addr = {
     node_id;
     addr;
     socket = None;
-    connected = false;
+    conn_state = Disconnected;
     lock = Mutex.create ();
+    send_buf = Buffer.create 4096;
+    pending_send = None;
+    send_offset = 0;
   }
 
   (* Resolve hostname to IP address - supports both IP and DNS names *)
@@ -379,24 +404,59 @@ module Connection = struct
 
   let connect t =
     Mutex.lock t.lock;
-    if not t.connected then begin
-      (* Close any existing socket before reconnecting *)
-      (match t.socket with
-       | Some sock -> (try Unix.close sock with _ -> ()); t.socket <- None
-       | None -> ());
-      try
-        let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-        let resolved = resolve_host t.addr.host in
-        let addr = Unix.ADDR_INET (resolved, t.addr.port) in
-        Unix.connect sock addr;
-        Unix.set_nonblock sock;
-        t.socket <- Some sock;
-        t.connected <- true
-      with _ -> ()
-    end;
-    let result = t.connected in
+    (match t.conn_state with
+     | Connected -> ()
+     | Connecting -> ()  (* already in progress *)
+     | Disconnected ->
+         (* Close any existing socket before reconnecting *)
+         (match t.socket with
+          | Some sock -> (try Unix.close sock with _ -> ()); t.socket <- None
+          | None -> ());
+         try
+           let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+           Unix.set_nonblock sock;
+           let resolved = resolve_host t.addr.host in
+           let addr = Unix.ADDR_INET (resolved, t.addr.port) in
+           (try
+             Unix.connect sock addr;
+             (* Connected immediately (e.g. loopback) *)
+             t.socket <- Some sock;
+             t.conn_state <- Connected
+           with
+           | Unix.Unix_error (Unix.EINPROGRESS, _, _) ->
+               t.socket <- Some sock;
+               t.conn_state <- Connecting
+           | Unix.Unix_error (Unix.EISCONN, _, _) ->
+               t.socket <- Some sock;
+               t.conn_state <- Connected
+           | _ ->
+               (try Unix.close sock with _ -> ()))
+         with _ -> ());
+    let result = t.conn_state = Connected in
     Mutex.unlock t.lock;
     result
+
+  (* Check if a Connecting socket has completed. Call under lock. *)
+  let check_connected_locked t =
+    match t.conn_state, t.socket with
+    | Connecting, Some sock ->
+        (* Use select to check if writable (connect completed) *)
+        let _, wready, _ = Unix.select [] [sock] [] 0.0 in
+        if wready <> [] then begin
+          (* Check for connect error *)
+          match Unix.getsockopt_error sock with
+          | None -> t.conn_state <- Connected
+          | Some _ ->
+              (try Unix.close sock with _ -> ());
+              t.socket <- None;
+              t.conn_state <- Disconnected
+        end
+    | _ -> ()
+
+  let check_connected t =
+    Mutex.lock t.lock;
+    check_connected_locked t;
+    Mutex.unlock t.lock
 
   let disconnect t =
     Mutex.lock t.lock;
@@ -405,32 +465,69 @@ module Connection = struct
          (try Unix.close sock with _ -> ());
          t.socket <- None
      | None -> ());
-    t.connected <- false;
+    t.conn_state <- Disconnected;
+    Buffer.clear t.send_buf;
+    t.pending_send <- None;
+    t.send_offset <- 0;
     Mutex.unlock t.lock
 
   let send t data =
     Mutex.lock t.lock;
-    let result = match t.socket with
-    | Some sock when t.connected ->
-        (try
-          (* Length-prefixed message *)
-          let len_buf = Bytes.create 4 in
-          Bytes.set_int32_le len_buf 0 (Int32.of_int (String.length data));
-          let _ = Unix.write sock len_buf 0 4 in
-          let _ = Unix.write_substring sock data 0 (String.length data) in
-          true
-        with _ ->
-          t.connected <- false;
-          false)
-    | _ -> false
-    in
+    let can_send = t.conn_state = Connected || t.conn_state = Connecting in
+    if can_send then begin
+      (* Append length-prefixed message to send buffer *)
+      let len_buf = Bytes.create 4 in
+      Bytes.set_int32_le len_buf 0 (Int32.of_int (String.length data));
+      Buffer.add_bytes t.send_buf len_buf;
+      Buffer.add_string t.send_buf data
+    end;
     Mutex.unlock t.lock;
-    result
+    can_send
+
+  (* Flush buffered data to socket. Non-blocking — partial writes are fine. *)
+  let flush t =
+    Mutex.lock t.lock;
+    (match t.conn_state, t.socket with
+     | Connected, Some sock ->
+         (* Promote buffer to pending_send if needed *)
+         if t.pending_send = None && Buffer.length t.send_buf > 0 then begin
+           t.pending_send <- Some (Buffer.contents t.send_buf);
+           t.send_offset <- 0;
+           Buffer.clear t.send_buf
+         end;
+         (match t.pending_send with
+          | Some data ->
+              let remaining = String.length data - t.send_offset in
+              if remaining > 0 then begin
+                (try
+                  let n = Unix.write_substring sock data t.send_offset remaining in
+                  t.send_offset <- t.send_offset + n;
+                  if t.send_offset >= String.length data then begin
+                    t.pending_send <- None;
+                    t.send_offset <- 0
+                  end
+                with
+                | Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) -> ()
+                | exn ->
+                    Printf.eprintf "[flush] write error: %s\n%!" (Printexc.to_string exn);
+                    (try Unix.close sock with _ -> ());
+                    t.socket <- None;
+                    t.conn_state <- Disconnected;
+                    Buffer.clear t.send_buf;
+                    t.pending_send <- None;
+                    t.send_offset <- 0)
+              end else begin
+                t.pending_send <- None;
+                t.send_offset <- 0
+              end
+          | None -> ())
+     | _ -> ());
+    Mutex.unlock t.lock
 
   let recv t =
     Mutex.lock t.lock;
     let result = match t.socket with
-    | Some sock when t.connected ->
+    | Some sock when t.conn_state = Connected ->
         (try
           (* Read length prefix *)
           let len_buf = Bytes.create 4 in
@@ -444,7 +541,7 @@ module Connection = struct
           end else None
         with Unix.Unix_error (Unix.EAGAIN, _, _) -> None
            | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) -> None
-           | _ -> t.connected <- false; None)
+           | _ -> t.conn_state <- Disconnected; None)
     | _ -> None
     in
     Mutex.unlock t.lock;
@@ -452,7 +549,7 @@ module Connection = struct
 
   let is_connected t =
     Mutex.lock t.lock;
-    let result = t.connected in
+    let result = t.conn_state = Connected in
     Mutex.unlock t.lock;
     result
 end
@@ -472,6 +569,8 @@ module Node = struct
     mutable listener: Unix.file_descr option;
     mutable running: bool;
     lock: Mutex.t;
+    (* Callback for raw batch replication messages from kafka_cluster_node *)
+    mutable on_raw_batch_msg: (node_id -> Wal_replication.replication_message -> unit) option;
   }
 
   let create ~id ~addr ?(config=default_config) () =
@@ -492,6 +591,7 @@ module Node = struct
       listener = None;
       running = false;
       lock = Mutex.create ();
+      on_raw_batch_msg = None;
     }
 
   (* Add a known node to the cluster view *)
@@ -531,14 +631,13 @@ module Node = struct
     Mutex.unlock t.lock;
     result
 
-  (* Send message to a node *)
+  (* Send message to a node — buffers data, never blocks *)
   let send_to t ~node_id msg =
     match get_connection t ~node_id with
     | Some conn ->
-        let did_connect = Connection.is_connected conn || Connection.connect conn in
-        if did_connect then
-          Connection.send conn (Proto.encode_message msg)
-        else false
+        if not (Connection.is_connected conn) then
+          ignore (Connection.connect conn);
+        Connection.send conn (Proto.encode_message msg)
     | None -> false
 
   (* Broadcast message to all nodes *)
@@ -560,13 +659,14 @@ module Node = struct
     broadcast t msg
 
   (* Handle incoming heartbeat *)
-  let handle_heartbeat t ~from_node ~timestamp ~state:remote_state =
+  let handle_heartbeat t ~from_node ~timestamp:_ ~state:remote_state =
     Mutex.lock t.lock;
     (match Hashtbl.find_opt t.nodes from_node with
      | Some info ->
-         info.last_heartbeat <- timestamp;
+         info.last_heartbeat <- Unix.gettimeofday ();
          info.state <- remote_state
-     | None -> ());
+     | None ->
+         Printf.eprintf "[cluster] Heartbeat from unknown node %d (ignoring)\n%!" from_node);
     Mutex.unlock t.lock;
     (* Send ack *)
     let _ = send_to t ~node_id:from_node (HeartbeatAck {
@@ -665,6 +765,11 @@ module Node = struct
              Mutex.unlock t.lock
          | _ -> ())
 
+    | RawBatchReplicationMessage { from_node; msg } ->
+        (match t.on_raw_batch_msg with
+         | Some cb -> cb from_node msg
+         | None -> ())
+
     | JoinRequest { node_id; addr } ->
         add_node t ~id:node_id ~addr;
         (* Send join response with cluster view *)
@@ -727,6 +832,16 @@ module Node = struct
 
     (* Close all connections *)
     Hashtbl.iter (fun _ conn -> Connection.disconnect conn) t.connections
+
+  (* Flush pending sends on all connections — non-blocking *)
+  let flush_sends t =
+    Mutex.lock t.lock;
+    let conns = Hashtbl.fold (fun _id conn acc -> conn :: acc) t.connections [] in
+    Mutex.unlock t.lock;
+    List.iter (fun conn ->
+      Connection.check_connected conn;
+      Connection.flush conn
+    ) conns
 
   (* Get cluster statistics *)
   let stats t =

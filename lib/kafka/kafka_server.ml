@@ -1,9 +1,8 @@
-(** Kafka-compatible TCP server for Lattice — zero-copy design.
+(** Kafka-compatible TCP server for Lattice — zero-copy mmap design.
 
-    Stores raw RecordBatch blobs directly without decoding.
-    On produce: patch baseOffset in the raw bytes (before CRC, so no
-    recomputation needed), store in per-partition ring buffer.
-    On fetch: concatenate raw batch blobs from ring — already in wire format.
+    Stores raw RecordBatch blobs in mmap'd segment files (OS page cache).
+    On produce: patch baseOffset in the raw bytes, memcpy into mmap'd segment.
+    On fetch: blit directly from mmap'd region — zero-copy from page cache.
 
     Uses io_uring for high-performance async I/O.
 
@@ -19,115 +18,6 @@
 open Kafka_types
 
 external malloc_trim : unit -> unit = "lattice_malloc_trim"
-
-(* --- Per-partition batch ring buffer --- *)
-(* Stores raw RecordBatch blobs for zero-copy produce/fetch.
-   Each entry is one RecordBatch with patched baseOffset.
-   Binary search by offset for efficient fetch lookups. *)
-module BatchRing = struct
-  type entry = {
-    base_offset: int64;        (* first record offset in this batch *)
-    record_count: int;         (* number of records *)
-    raw: bytes;                (* complete RecordBatch, baseOffset patched *)
-  }
-
-  type t = {
-    entries: entry option array;   (* fixed-size ring *)
-    capacity: int;
-    write_pos: int Atomic.t;      (* next write position, monotonic *)
-  }
-
-  let create ~capacity = {
-    entries = Array.make capacity None;
-    capacity;
-    write_pos = Atomic.make 0;
-  }
-
-  let push t entry =
-    let pos = Atomic.fetch_and_add t.write_pos 1 in
-    t.entries.(pos mod t.capacity) <- Some entry
-
-  (** Find first batch index covering [start_offset]. Returns index or [wp] if none. *)
-  let find_first t ~start_offset =
-    let wp = Atomic.get t.write_pos in
-    let ring_start = max 0 (wp - t.capacity) in
-    if ring_start >= wp then wp
-    else begin
-      let lo = ref ring_start in
-      let hi = ref (wp - 1) in
-      let first_idx = ref wp in
-      while !lo <= !hi do
-        let mid = !lo + (!hi - !lo) / 2 in
-        match t.entries.(mid mod t.capacity) with
-        | Some e ->
-          let end_off = Int64.add e.base_offset (Int64.of_int e.record_count) in
-          if end_off <= start_offset then
-            lo := mid + 1
-          else begin
-            first_idx := mid;
-            hi := mid - 1
-          end
-        | None -> lo := mid + 1
-      done;
-      !first_idx
-    end
-
-  (** Read batches from [start_offset] forward, up to [max_bytes].
-      Returns concatenated raw RecordBatch bytes (already in wire format). *)
-  let read t ~start_offset ~max_bytes =
-    let wp = Atomic.get t.write_pos in
-    let first_idx = find_first t ~start_offset in
-    if first_idx >= wp then Bytes.empty
-    else begin
-      let total = ref 0 in
-      let last_idx = ref first_idx in
-      let i = ref first_idx in
-      while !i < wp && !total < max_bytes do
-        (match t.entries.(!i mod t.capacity) with
-         | Some e ->
-           total := !total + Bytes.length e.raw;
-           last_idx := !i
-         | None -> ());
-        incr i
-      done;
-      let result = Bytes.create !total in
-      let pos = ref 0 in
-      for j = first_idx to !last_idx do
-        match t.entries.(j mod t.capacity) with
-        | Some e ->
-          let len = Bytes.length e.raw in
-          Bytes.blit e.raw 0 result !pos len;
-          pos := !pos + len
-        | None -> ()
-      done;
-      result
-    end
-
-  (** Write batches directly into a Cstruct at [cs_off], up to [max_bytes].
-      Returns total bytes written. Zero-copy: blits from ring entries directly
-      without intermediate allocation. *)
-  let read_into_cstruct t ~start_offset ~max_bytes cs cs_off =
-    let wp = Atomic.get t.write_pos in
-    let first_idx = find_first t ~start_offset in
-    if first_idx >= wp then 0
-    else begin
-      let total = ref 0 in
-      let i = ref first_idx in
-      while !i < wp && !total < max_bytes do
-        (match t.entries.(!i mod t.capacity) with
-         | Some e ->
-           let len = Bytes.length e.raw in
-           if !total + len <= max_bytes then begin
-             Cstruct.blit_from_bytes e.raw 0 cs (cs_off + !total) len;
-             total := !total + len
-           end else
-             i := wp  (* stop *)
-         | None -> ());
-        incr i
-      done;
-      !total
-    end
-end
 
 (* --- io_uring configuration --- *)
 
@@ -147,6 +37,7 @@ type client = {
   mutable write_total: int;      (* total bytes to write *)
   mutable write_done: int;       (* bytes written so far *)
   buf_idx: int;                  (* pool index for recycling *)
+  mutable parked: bool;          (* true when waiting for HW acks *)
 }
 
 type op_data =
@@ -154,19 +45,46 @@ type op_data =
   | Read of client
   | Write of client
 
-(* --- Server state --- *)
+type hw_target = {
+  stream_id: string;
+  required_offset: int64;      (* HW must reach this *)
+}
 
-(* 128K batches per partition. At ~60 records/batch (256B × 60 ≈ 16KB batch),
-   this covers ~8M records per partition (~48M total for 6 partitions).
-   Memory: 128K × 16KB × 6 = ~12 GB. Ring evicts oldest when full. *)
-let batch_ring_capacity = 128 * 1024
+type pending_produce = {
+  client: client;
+  response_bytes: bytes;       (* pre-encoded framed response *)
+  response_len: int;
+  timeout_response_bytes: bytes;  (* pre-encoded timeout response *)
+  timeout_response_len: int;
+  targets: hw_target list;     (* ALL must be satisfied *)
+  deadline: float;
+}
+
+type produce_result =
+  | ProduceImmediate of response option
+  | ProduceDeferred of {
+      response_bytes: bytes;
+      response_len: int;
+      timeout_response_bytes: bytes;
+      timeout_response_len: int;
+      targets: hw_target list;
+      deadline: float;
+    }
+
+(* --- Server state --- *)
 
 type t = {
   config: Kafka_topic_config.t;
   offset_tracker: Kafka_offset_tracker.t;
+  data_dir: string;
   port: int;
-  mutable running: bool;
-  rings: (string, BatchRing.t) Hashtbl.t;  (* stream_id → batch ring *)
+  running: bool Atomic.t;
+  segment_mgrs: (string, Kafka_segment.t) Hashtbl.t;  (* stream_id → segment manager *)
+  segment_lock: Mutex.t;                               (* protects segment_mgrs *)
+  key_indexer: Kafka_key_indexer.t option;
+  cluster_state: Kafka_cluster_state.t option;         (* None = standalone mode *)
+  high_watermarks: (string, int64) Hashtbl.t;          (* stream_id → HW offset *)
+  hw_lock: Mutex.t;                                    (* protects high_watermarks *)
 }
 
 (* --- Supported API versions --- *)
@@ -180,14 +98,17 @@ let supported_api_versions = [
   { av_api_key = api_key_init_producer_id; av_min_version = 0; av_max_version = 0 };
 ]
 
-(* --- Helper: get or create partition ring --- *)
+(* --- Helper: get or create segment manager --- *)
 
-let get_ring t stream_id =
-  match Hashtbl.find_opt t.rings stream_id with
-  | Some r -> r
-  | None ->
-    let r = BatchRing.create ~capacity:batch_ring_capacity in
-    Hashtbl.replace t.rings stream_id r; r
+let get_segment_mgr t stream_id =
+  Mutex.lock t.segment_lock;
+  Fun.protect ~finally:(fun () -> Mutex.unlock t.segment_lock) (fun () ->
+    match Hashtbl.find_opt t.segment_mgrs stream_id with
+    | Some s -> s
+    | None ->
+      let s = Kafka_segment.create ~data_dir:t.data_dir ~stream_id () in
+      Hashtbl.replace t.segment_mgrs stream_id s; s
+  )
 
 (* --- Request handlers --- *)
 
@@ -197,13 +118,56 @@ let handle_api_versions _t _req =
     av_api_versions = supported_api_versions;
   }
 
+let partition_metadata_standalone t (pi : Kafka_topic_config.partition_info) = {
+  pm_error_code = 0;
+  pm_partition_id = Int32.of_int pi.partition_id;
+  pm_leader = Int32.of_int t.config.node_id;
+  pm_replicas = [Int32.of_int t.config.node_id];
+  pm_isr = [Int32.of_int t.config.node_id];
+}
+
+let partition_metadata_cluster cs (pi : Kafka_topic_config.partition_info) topic_name =
+  let stream_id = Kafka_topic_config.stream_id_for_partition
+    topic_name pi.partition_id in
+  match Kafka_cluster_state.get_assignment cs ~stream_id with
+  | Some a -> {
+      pm_error_code = 0;
+      pm_partition_id = Int32.of_int pi.partition_id;
+      pm_leader = Int32.of_int a.leader_node_id;
+      pm_replicas = List.map Int32.of_int a.replica_node_ids;
+      pm_isr = List.map Int32.of_int a.isr_node_ids;
+    }
+  | None -> {
+      pm_error_code = 5;  (* LEADER_NOT_AVAILABLE *)
+      pm_partition_id = Int32.of_int pi.partition_id;
+      pm_leader = -1l;
+      pm_replicas = [];
+      pm_isr = [];
+    }
+
 let handle_metadata t (req : metadata_request) =
-  let brokers = [
-    { bm_node_id = Int32.of_int t.config.node_id;
-      bm_host = t.config.host;
-      bm_port = Int32.of_int t.config.port;
-      bm_rack = None }
-  ] in
+  let (brokers, controller_id) = match t.cluster_state with
+  | None ->
+      ([{ bm_node_id = Int32.of_int t.config.node_id;
+          bm_host = t.config.host;
+          bm_port = Int32.of_int t.config.port;
+          bm_rack = None }],
+       Int32.of_int t.config.node_id)
+  | Some cs ->
+      let broker_list = Kafka_cluster_state.get_brokers cs in
+      let bms = List.map (fun (b : Kafka_cluster_state.broker_info) -> {
+        bm_node_id = Int32.of_int b.node_id;
+        bm_host = b.host;
+        bm_port = Int32.of_int b.kafka_port;
+        bm_rack = None;
+      }) broker_list in
+      let ctrl = Int32.of_int (Kafka_cluster_state.get_controller_id cs) in
+      (bms, ctrl)
+  in
+  let make_partition_meta ti pi = match t.cluster_state with
+    | None -> partition_metadata_standalone t pi
+    | Some cs -> partition_metadata_cluster cs pi ti.Kafka_topic_config.topic_name
+  in
   let topics =
     match req.md_topics with
     | None ->
@@ -211,13 +175,7 @@ let handle_metadata t (req : metadata_request) =
         tm_error_code = 0;
         tm_topic = ti.topic_name;
         tm_is_internal = false;
-        tm_partitions = List.map (fun (pi : Kafka_topic_config.partition_info) -> {
-          pm_error_code = 0;
-          pm_partition_id = Int32.of_int pi.partition_id;
-          pm_leader = Int32.of_int t.config.node_id;
-          pm_replicas = [Int32.of_int t.config.node_id];
-          pm_isr = [Int32.of_int t.config.node_id];
-        }) ti.partitions
+        tm_partitions = List.map (make_partition_meta ti) ti.partitions
       }) t.config.topics
     | Some topic_names ->
       List.map (fun name ->
@@ -226,13 +184,7 @@ let handle_metadata t (req : metadata_request) =
             tm_error_code = 0;
             tm_topic = ti.topic_name;
             tm_is_internal = false;
-            tm_partitions = List.map (fun (pi : Kafka_topic_config.partition_info) -> {
-              pm_error_code = 0;
-              pm_partition_id = Int32.of_int pi.partition_id;
-              pm_leader = Int32.of_int t.config.node_id;
-              pm_replicas = [Int32.of_int t.config.node_id];
-              pm_isr = [Int32.of_int t.config.node_id];
-            }) ti.partitions
+            tm_partitions = List.map (make_partition_meta ti) ti.partitions
           }
         | None -> {
             tm_error_code = 3;  (* UNKNOWN_TOPIC_OR_PARTITION *)
@@ -244,20 +196,34 @@ let handle_metadata t (req : metadata_request) =
   in
   MetadataResp {
     md_brokers = brokers;
-    md_controller_id = Int32.of_int t.config.node_id;
+    md_controller_id = controller_id;
     md_topics = topics;
   }
 
 (** Zero-copy produce: read record_count from header, assign base_offset,
     patch baseOffset bytes [0-7] (before CRC at [17-20], so CRC stays valid),
-    store raw blob in BatchRing. No RecordBatch decode. *)
-let handle_produce t (req : produce_request) =
+    memcpy into mmap'd segment. No RecordBatch decode. *)
+let is_leader_for t ~stream_id =
+  match t.cluster_state with
+  | None -> true  (* standalone: always leader *)
+  | Some cs -> Kafka_cluster_state.is_leader cs ~stream_id
+
+let handle_produce t ~correlation_id ~api_version (req : produce_request) =
+  let targets = ref [] in
   let responses = List.map (fun (td : produce_topic_data) ->
     let partition_responses = List.map (fun (pd : produce_partition_data) ->
       let stream_id = Kafka_topic_config.stream_id_for_partition
         td.ptd_topic (Int32.to_int pd.ppd_partition) in
-      let batch_bytes = pd.ppd_record_batch in
-      let batch_len = Bytes.length batch_bytes in
+      (* Leadership check in cluster mode *)
+      if not (is_leader_for t ~stream_id) then
+        { ppr_partition = pd.ppd_partition;
+          ppr_error_code = 6;  (* NOT_LEADER_OR_FOLLOWER *)
+          ppr_base_offset = -1L;
+          ppr_log_append_time = -1L }
+      else
+      let batch_buf = pd.ppd_batch_buf in
+      let batch_off = pd.ppd_batch_off in
+      let batch_len = pd.ppd_batch_len in
       if batch_len < 61 then
         { ppr_partition = pd.ppd_partition;
           ppr_error_code = 87;  (* INVALID_RECORD *)
@@ -267,16 +233,17 @@ let handle_produce t (req : produce_request) =
         try
           (* Read record count from header — no full decode *)
           let record_count = Kafka_record_batch.record_count_raw
-            batch_bytes ~off:0 ~len:batch_len in
+            batch_buf ~off:batch_off ~len:batch_len in
           (* Assign sequential offsets (just a counter) *)
           let base_offset = Kafka_offset_tracker.assign_offsets
             t.offset_tracker ~stream_id ~count:record_count in
-          (* Patch baseOffset in raw bytes [0-7].
-             CRC at [17-20] covers [21..end] only, so this is safe. *)
-          Bytes.set_int64_be batch_bytes 0 base_offset;
-          (* Store raw batch in ring *)
-          let ring = get_ring t stream_id in
-          BatchRing.push ring { base_offset; record_count; raw = batch_bytes };
+          (* Append to mmap'd segment (patches baseOffset internally) *)
+          let seg_mgr = get_segment_mgr t stream_id in
+          Kafka_segment.append_batch seg_mgr batch_buf
+            ~off:batch_off ~len:batch_len ~base_offset ~record_count;
+          let log_end = Int64.add base_offset (Int64.of_int record_count) in
+          if req.pr_acks = -1 && t.cluster_state <> None then
+            targets := { stream_id; required_offset = log_end } :: !targets;
           let now_ms = Int64.of_float (Unix.gettimeofday () *. 1000.0) in
           { ppr_partition = pd.ppd_partition;
             ppr_error_code = 0;
@@ -293,11 +260,36 @@ let handle_produce t (req : produce_request) =
     { ptr_topic = td.ptd_topic;
       ptr_partitions = partition_responses }
   ) req.pr_topics in
-  let resp =
-    if req.pr_acks = 0 then None  (* acks=0: no response *)
-    else Some (ProduceResp { pr_responses = responses; pr_throttle_time_ms = 0l })
-  in
-  resp
+  if req.pr_acks = 0 then ProduceImmediate None
+  else if req.pr_acks = -1 && t.cluster_state <> None && !targets <> [] then begin
+    (* acks=-1 with cluster: defer until all ISR replicas ack *)
+    let success_resp = ProduceResp { pr_responses = responses; pr_throttle_time_ms = 0l } in
+    let response_bytes = Kafka_codec.encode_framed_response
+      ~api_version correlation_id success_resp in
+    let response_len = Bytes.length response_bytes in
+    (* Build timeout response: error_code=7 for partitions that had targets *)
+    let target_stream_ids = List.map (fun (tgt : hw_target) -> tgt.stream_id) !targets in
+    let timeout_responses = List.map (fun (tr : produce_topic_response) ->
+      { ptr_topic = tr.ptr_topic;
+        ptr_partitions = List.map (fun (pr : produce_partition_response) ->
+          let sid = Kafka_topic_config.stream_id_for_partition
+            tr.ptr_topic (Int32.to_int pr.ppr_partition) in
+          if List.mem sid target_stream_ids && pr.ppr_error_code = 0 then
+            { pr with ppr_error_code = 7 }  (* REQUEST_TIMED_OUT *)
+          else pr
+        ) tr.ptr_partitions }
+    ) responses in
+    let timeout_resp = ProduceResp { pr_responses = timeout_responses; pr_throttle_time_ms = 0l } in
+    let timeout_response_bytes = Kafka_codec.encode_framed_response
+      ~api_version correlation_id timeout_resp in
+    let timeout_response_len = Bytes.length timeout_response_bytes in
+    let deadline = Unix.gettimeofday () +. (Int32.to_float req.pr_timeout_ms /. 1000.0) in
+    ProduceDeferred {
+      response_bytes; response_len;
+      timeout_response_bytes; timeout_response_len;
+      targets = !targets; deadline }
+  end else
+    ProduceImmediate (Some (ProduceResp { pr_responses = responses; pr_throttle_time_ms = 0l }))
 
 (** Encode a fetch response directly into the write Cstruct.
     Writes batch data straight from ring entries — no intermediate allocation.
@@ -332,13 +324,22 @@ let encode_fetch_response_direct t (req : fetch_request) correlation_id cs cs_of
       let part_max = Int32.to_int pr.fpr_max_bytes in
       let log_end = Kafka_offset_tracker.log_end_offset
         t.offset_tracker ~stream_id in
+      let hw =
+        Mutex.lock t.hw_lock;
+        let v = match Hashtbl.find_opt t.high_watermarks stream_id with
+          | Some hw -> hw
+          | None -> log_end  (* standalone: HW = log end *)
+        in
+        Mutex.unlock t.hw_lock; v
+      in
+      let error_code = if not (is_leader_for t ~stream_id) then 6 else 0 in
       (* Partition header *)
       put_i32 pr.fpr_partition;       (* partition_id *)
-      put_i16 0;                       (* error_code *)
-      put_i64 log_end;                (* high_watermark *)
-      put_i64 log_end;                (* last_stable_offset *)
+      put_i16 error_code;             (* error_code *)
+      put_i64 hw;                     (* high_watermark *)
+      put_i64 hw;                     (* last_stable_offset *)
       put_i32 0l;                      (* aborted_transactions count = 0 *)
-      (* Record batches: write size placeholder, then blit directly from ring *)
+      (* Record batches: write size placeholder, then blit from mmap'd segments *)
       let size_pos = !p in
       put_i32 0l;  (* placeholder *)
       (* Respect per-partition limit and buffer space *)
@@ -346,8 +347,8 @@ let encode_fetch_response_direct t (req : fetch_request) correlation_id cs cs_of
       let data_written =
         if fetch_offset >= log_end || data_max <= 0 then 0
         else
-          let ring = get_ring t stream_id in
-          BatchRing.read_into_cstruct ring ~start_offset:fetch_offset
+          let seg_mgr = get_segment_mgr t stream_id in
+          Kafka_segment.read_batches seg_mgr ~start_offset:fetch_offset
             ~max_bytes:data_max cs !p
       in
       Cstruct.BE.set_uint32 cs size_pos (Int32.of_int data_written);
@@ -405,21 +406,58 @@ let dispatch t header request =
   match request with
   | ApiVersionsReq req -> Some (handle_api_versions t req)
   | MetadataReq req -> Some (handle_metadata t req)
-  | ProduceReq req -> handle_produce t req
+  | ProduceReq _ -> assert false  (* handled in process_messages *)
   | FetchReq _ -> Some (FetchResp { fr_throttle_time_ms = 0l; fr_responses = [] })
   | ListOffsetsReq req -> Some (handle_list_offsets t req)
   | InitProducerIdReq req -> Some (handle_init_producer_id t req)
 
 (* --- io_uring event loop (per-domain) --- *)
 
-let create ~config ~offset_tracker ~port =
+let create ~config ~offset_tracker ~data_dir ?(enable_key_index=false)
+    ?cluster_state ~port () =
+  let segment_mgrs = Hashtbl.create 16 in
+  let key_indexer =
+    if enable_key_index then begin
+      Printf.printf "Key indexer enabled — RocksDB at %s/key-index\n%!" data_dir;
+      Some (Kafka_key_indexer.create ~data_dir)
+    end else
+      None
+  in
   {
     config;
     offset_tracker;
+    data_dir;
     port;
-    running = true;
-    rings = Hashtbl.create 16;
+    running = Atomic.make true;
+    segment_mgrs;
+    segment_lock = Mutex.create ();
+    key_indexer;
+    cluster_state;
+    high_watermarks = Hashtbl.create 64;
+    hw_lock = Mutex.create ();
   }
+
+(* Update high watermark for a partition — called after replication acks *)
+let update_high_watermark t ~stream_id ~offset =
+  Mutex.lock t.hw_lock;
+  Fun.protect ~finally:(fun () -> Mutex.unlock t.hw_lock) (fun () ->
+    let current = match Hashtbl.find_opt t.high_watermarks stream_id with
+      | Some v -> v
+      | None -> 0L
+    in
+    if offset > current then
+      Hashtbl.replace t.high_watermarks stream_id offset
+  )
+
+let start_key_indexer t =
+  match t.key_indexer with
+  | Some idx ->
+    Kafka_key_indexer.start idx (fun () ->
+      Mutex.lock t.segment_lock;
+      Fun.protect ~finally:(fun () -> Mutex.unlock t.segment_lock) (fun () ->
+        Hashtbl.fold (fun stream_id mgr acc -> (stream_id, mgr) :: acc)
+          t.segment_mgrs []))
+  | None -> ()
 
 let run_domain t ~domain_id =
   let ring = Uring.create ~queue_depth:ring_depth () in
@@ -438,6 +476,8 @@ let run_domain t ~domain_id =
   let free_bufs = Queue.create () in
   for i = 0 to max_clients - 1 do Queue.add i free_bufs done;
 
+  let pending_acks : pending_produce list ref = ref [] in
+
   let alloc_client fd =
     if Queue.is_empty free_bufs then None
     else
@@ -446,10 +486,12 @@ let run_domain t ~domain_id =
              write_cs = write_cstructs.(idx);
              recv_buf = recv_bufs.(idx);
              recv_pos = 0; write_total = 0; write_done = 0;
-             buf_idx = idx }
+             buf_idx = idx; parked = false }
   in
   let free_client c =
     c.recv_pos <- 0;
+    c.parked <- false;
+    pending_acks := List.filter (fun p -> p.client != c) !pending_acks;
     Queue.add c.buf_idx free_bufs;
     (try Unix.close c.fd with _ -> ())
   in
@@ -480,15 +522,16 @@ let run_domain t ~domain_id =
   let process_messages c =
     let write_pos = ref 0 in
     let continue = ref true in
+    let buf_off = ref 0 in  (* track consumed offset, defer blit *)
+    let deferred = ref None in
     while !continue do
-      match Kafka_codec.read_framed c.recv_buf ~off:0 ~len:c.recv_pos with
+      let avail = c.recv_pos - !buf_off in
+      match Kafka_codec.read_framed_view c.recv_buf ~off:!buf_off ~len:avail with
       | None -> continue := false
-      | Some (payload, consumed) ->
-        let remaining = c.recv_pos - consumed in
-        if remaining > 0 then
-          Bytes.blit c.recv_buf consumed c.recv_buf 0 remaining;
-        c.recv_pos <- remaining;
-        let dec = Kafka_codec.Dec.of_bytes payload in
+      | Some (payload_off, payload_len, consumed) ->
+        buf_off := !buf_off + consumed;
+        let dec = Kafka_codec.Dec.create c.recv_buf
+          ~off:payload_off ~len:payload_len in
         let header = Kafka_codec.decode_request_header dec in
         (try
           let request = Kafka_codec.decode_request header dec in
@@ -502,6 +545,27 @@ let run_domain t ~domain_id =
                write_pos := !write_pos + written
              end else
                continue := false
+           | ProduceReq req ->
+             (match handle_produce t ~correlation_id:header.correlation_id
+                ~api_version:header.api_version req with
+              | ProduceImmediate (Some response) ->
+                let written = Kafka_codec.encode_framed_response_into_cstruct
+                  ~api_version:header.api_version header.correlation_id response
+                  c.write_cs !write_pos write_buf_size in
+                if written > 0 then
+                  write_pos := !write_pos + written
+                else
+                  continue := false
+              | ProduceImmediate None -> ()
+              | ProduceDeferred info ->
+                deferred := Some { client = c;
+                  response_bytes = info.response_bytes;
+                  response_len = info.response_len;
+                  timeout_response_bytes = info.timeout_response_bytes;
+                  timeout_response_len = info.timeout_response_len;
+                  targets = info.targets;
+                  deadline = info.deadline };
+                continue := false)
            | _ ->
              match dispatch t header request with
              | Some response ->
@@ -522,15 +586,61 @@ let run_domain t ~domain_id =
         | exn ->
           Printf.eprintf "Handler error: %s\n%!" (Printexc.to_string exn))
     done;
-    !write_pos
+    (* Deferred blit: shift unconsumed bytes to start of recv_buf *)
+    let remaining = c.recv_pos - !buf_off in
+    if remaining > 0 && !buf_off > 0 then
+      Bytes.blit c.recv_buf !buf_off c.recv_buf 0 remaining;
+    c.recv_pos <- remaining;
+    (!write_pos, !deferred)
   in
 
   let process_or_read c =
-    let resp_len = process_messages c in
-    if resp_len > 0 then
-      submit_write c resp_len
-    else
-      submit_read c
+    let (resp_len, deferred) = process_messages c in
+    match deferred with
+    | Some pending ->
+      pending_acks := pending :: !pending_acks;
+      c.parked <- true;
+      if resp_len > 0 then submit_write c resp_len
+      (* else: client fully parked, no I/O submitted *)
+    | None ->
+      if resp_len > 0 then
+        submit_write c resp_len
+      else
+        submit_read c
+  in
+
+  let check_pending_acks () =
+    let now = Unix.gettimeofday () in
+    let remaining = ref [] in
+    List.iter (fun (p : pending_produce) ->
+      (* Only resolve if client's write buffer is available *)
+      if p.client.write_done < p.client.write_total then
+        remaining := p :: !remaining
+      else begin
+        let resolved =
+          Mutex.lock t.hw_lock;
+          let v = List.for_all (fun (target : hw_target) ->
+            match Hashtbl.find_opt t.high_watermarks target.stream_id with
+            | Some hw -> hw >= target.required_offset
+            | None -> false
+          ) p.targets in
+          Mutex.unlock t.hw_lock; v
+        in
+        if resolved then begin
+          Cstruct.blit_from_bytes p.response_bytes 0
+            p.client.write_cs 0 p.response_len;
+          p.client.parked <- false;
+          submit_write p.client p.response_len
+        end else if now >= p.deadline then begin
+          Cstruct.blit_from_bytes p.timeout_response_bytes 0
+            p.client.write_cs 0 p.timeout_response_len;
+          p.client.parked <- false;
+          submit_write p.client p.timeout_response_len
+        end else
+          remaining := p :: !remaining
+      end
+    ) !pending_acks;
+    pending_acks := List.rev !remaining
   in
 
   let process_completion result data =
@@ -558,9 +668,10 @@ let run_domain t ~domain_id =
     | Write c ->
       if result > 0 then begin
         c.write_done <- c.write_done + result;
-        if c.write_done >= c.write_total then
-          process_or_read c
-        else begin
+        if c.write_done >= c.write_total then begin
+          if c.parked then ()  (* pending_acks will resolve *)
+          else process_or_read c
+        end else begin
           let remaining = c.write_total - c.write_done in
           let sub = Cstruct.sub c.write_cs c.write_done remaining in
           ignore (Uring.writev ring ~file_offset:off c.fd [sub] (Write c))
@@ -572,10 +683,7 @@ let run_domain t ~domain_id =
   submit_accept ();
   ignore (Uring.submit ring);
 
-  let idle_ticks = ref 0 in
-  let compacted = ref false in
-
-  while t.running do
+  while Atomic.get t.running do
     let had_work = ref false in
     (match Uring.wait ~timeout:0.1 ring with
      | Uring.None -> ()
@@ -588,23 +696,13 @@ let run_domain t ~domain_id =
         had_work := true; process_completion result data; drain ()
     in
     drain ();
+    if !pending_acks <> [] then begin
+      check_pending_acks ();
+      had_work := true
+    end;
     ignore (Uring.submit ring);
     Kafka_offset_tracker.maybe_flush t.offset_tracker;
-
-    (* Idle GC: after ~10 seconds with no I/O, compact the heap to
-       release memory back to the OS.
-       Gc.compact() is stop-the-world but acceptable when truly idle. *)
-    if !had_work then begin
-      idle_ticks := 0;
-      compacted := false
-    end else begin
-      incr idle_ticks;
-      if !idle_ticks = 100 && not !compacted then begin  (* 100 × 0.1s = 10s *)
-        Gc.compact ();
-        malloc_trim ();
-        compacted := true
-      end
-    end
+    if not !had_work then Unix.sleepf 0.001
   done;
 
   Uring.exit ring;
@@ -613,6 +711,7 @@ let run_domain t ~domain_id =
 let run ?(domains=1) t =
   Printf.printf "Kafka server on port %d (io_uring, %d domain%s)\n%!"
     t.port domains (if domains > 1 then "s" else "");
+  start_key_indexer t;
   if domains <= 1 then
     run_domain t ~domain_id:0
   else begin
@@ -625,4 +724,14 @@ let run ?(domains=1) t =
     Array.iter Domain.join spawned
   end
 
-let stop t = t.running <- false
+let stop t =
+  Atomic.set t.running false;
+  (match t.key_indexer with
+   | Some idx -> Kafka_key_indexer.close idx
+   | None -> ());
+  Mutex.lock t.segment_lock;
+  Fun.protect ~finally:(fun () -> Mutex.unlock t.segment_lock) (fun () ->
+    Hashtbl.iter (fun _stream_id seg_mgr ->
+      Kafka_segment.close seg_mgr
+    ) t.segment_mgrs
+  )

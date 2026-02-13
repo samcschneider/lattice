@@ -88,6 +88,17 @@ let log_end_offset t ~stream_id =
 let log_start_offset _t ~stream_id:_ =
   0L  (* Always 0 for now — we don't compact *)
 
+(* Set end offset directly — used by followers to advance offset
+   without assigning new ones (replicated data comes with pre-assigned offsets) *)
+let set_end_offset t ~stream_id ~offset =
+  Mutex.lock t.lock;
+  let st = get_stream t stream_id in
+  if offset > st.end_offset then begin
+    st.end_offset <- offset;
+    t.needs_meta_sync <- true
+  end;
+  Mutex.unlock t.lock
+
 (* --- Assign offsets for N records --- *)
 
 let assign_offsets t ~stream_id ~count =

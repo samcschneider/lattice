@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 COPY _build/default/bin/lattice_kafka_server.exe /usr/local/bin/lattice-kafka
+COPY deploy/lattice/entrypoint.sh /usr/local/bin/entrypoint.sh
 
-EXPOSE 9092
-ENTRYPOINT ["/usr/local/bin/lattice-kafka"]
+EXPOSE 9092 7000
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

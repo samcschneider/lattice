@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: lattice-headless
+  namespace: lattice-bench
+  labels:
+    app: lattice-cluster
+spec:
+  clusterIP: None
+  selector:
+    app: lattice-cluster
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+    - name: cluster
+      port: 7000
+      targetPort: 7000
+  publishNotReadyAddresses: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lattice-cluster
+  namespace: lattice-bench
+  labels:
+    app: lattice-cluster
+spec:
+  type: ClusterIP
+  selector:
+    app: lattice-cluster
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092

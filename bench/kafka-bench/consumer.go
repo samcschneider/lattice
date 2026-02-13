@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -12,63 +14,89 @@ import (
 func runConsume(cfg ConsumeConfig) {
 	brokers := strings.Split(cfg.Brokers, ",")
 
-	// Build partition assignments for assign-mode consumption (no consumer groups)
-	partitions := make(map[string]map[int32]kgo.Offset)
-	topicPartitions := make(map[int32]kgo.Offset)
-	for i := 0; i < cfg.Partitions; i++ {
-		topicPartitions[int32(i)] = kgo.NewOffset().AtStart()
-	}
-	partitions[cfg.Topic] = topicPartitions
-
-	opts := []kgo.Opt{
-		kgo.SeedBrokers(brokers...),
-		kgo.ConsumePartitions(partitions),
-		kgo.FetchMaxBytes(1 << 20),           // 1MB overall
-		kgo.FetchMaxPartitionBytes(1 << 20),  // 1MB per partition
-		kgo.FetchMaxWait(500 * time.Millisecond),
+	if cfg.Consumers < 1 {
+		cfg.Consumers = 1
 	}
 
-	client, err := kgo.NewClient(opts...)
-	if err != nil {
-		fmt.Printf("Consumer: failed to create client: %v\n", err)
-		return
-	}
-	defer client.Close()
+	var wg sync.WaitGroup
+	var totalRecords atomic.Int64
+	var totalBytes atomic.Int64
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.Duration)
 	defer cancel()
 
-	var totalRecords int64
-	var totalBytes int64
 	start := time.Now()
 
-	for {
-		fetches := client.PollFetches(ctx)
-		if ctx.Err() != nil {
-			break
+	for i := 0; i < cfg.Consumers; i++ {
+		// Round-robin partition assignment: consumer i gets partitions [i, i+C, i+2C, ...]
+		myPartitions := make(map[string]map[int32]kgo.Offset)
+		topicPartitions := make(map[int32]kgo.Offset)
+		for p := i; p < cfg.Partitions; p += cfg.Consumers {
+			topicPartitions[int32(p)] = kgo.NewOffset().AtStart()
 		}
-
-		fetches.EachRecord(func(r *kgo.Record) {
-			totalRecords++
-			totalBytes += int64(len(r.Value))
-		})
-
-		errs := fetches.Errors()
-		for _, e := range errs {
-			fmt.Printf("Consumer: fetch error topic=%s partition=%d: %v\n",
-				e.Topic, e.Partition, e.Err)
+		if len(topicPartitions) == 0 {
+			continue // more consumers than partitions
 		}
+		myPartitions[cfg.Topic] = topicPartitions
+
+		wg.Add(1)
+		go func(consumerID int, partitions map[string]map[int32]kgo.Offset) {
+			defer wg.Done()
+
+			opts := []kgo.Opt{
+				kgo.SeedBrokers(brokers...),
+				kgo.ConsumePartitions(partitions),
+				kgo.FetchMaxBytes(1 << 20),          // 1MB overall
+				kgo.FetchMaxPartitionBytes(1 << 20), // 1MB per partition
+				kgo.FetchMaxWait(500 * time.Millisecond),
+			}
+
+			client, err := kgo.NewClient(opts...)
+			if err != nil {
+				fmt.Printf("Consumer %d: failed to create client: %v\n", consumerID, err)
+				return
+			}
+			defer client.Close()
+
+			for {
+				fetches := client.PollFetches(ctx)
+				if ctx.Err() != nil {
+					break
+				}
+
+				fetches.EachRecord(func(r *kgo.Record) {
+					totalRecords.Add(1)
+					totalBytes.Add(int64(len(r.Value)))
+				})
+
+				errs := fetches.Errors()
+				for _, e := range errs {
+					fmt.Printf("Consumer %d: fetch error topic=%s partition=%d: %v\n",
+						consumerID, e.Topic, e.Partition, e.Err)
+				}
+
+				// Check num-records limit
+				if cfg.NumRecords > 0 && totalRecords.Load() >= int64(cfg.NumRecords) {
+					cancel()
+					break
+				}
+			}
+		}(i, myPartitions)
 	}
 
+	wg.Wait()
 	elapsed := time.Since(start)
+
+	records := totalRecords.Load()
+	bytes := totalBytes.Load()
 
 	result := ConsumeResult{
 		Mode:          "consume",
 		Target:        cfg.Brokers,
-		Records:       totalRecords,
+		Records:       records,
 		DurationSec:   elapsed.Seconds(),
-		RecordsPerSec: float64(totalRecords) / elapsed.Seconds(),
-		MBPerSec:      float64(totalBytes) / elapsed.Seconds() / 1048576,
+		RecordsPerSec: float64(records) / elapsed.Seconds(),
+		MBPerSec:      float64(bytes) / elapsed.Seconds() / 1048576,
 	}
 
 	printConsumeResult(result)

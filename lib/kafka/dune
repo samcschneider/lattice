@@ -1,7 +1,8 @@
 (library
  (name lattice_kafka)
  (modules kafka_types kafka_codec kafka_record_batch
-          kafka_offset_tracker kafka_server kafka_topic_config)
+          kafka_offset_tracker kafka_segment kafka_server kafka_topic_config
+          kafka_key_indexer kafka_cluster_state kafka_cluster_node)
  (wrapped false)
- (libraries unix threads uring cstruct optint)
- (foreign_stubs (language c) (names crc32c_stubs mem_stubs) (flags -msse4.2)))
+ (libraries unix threads uring cstruct optint lattice)
+ (foreign_stubs (language c) (names crc32c_stubs mem_stubs mmap_stubs) (flags -msse4.2)))

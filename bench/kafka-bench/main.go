@@ -35,6 +35,8 @@ type ConsumeConfig struct {
 	Topic      string
 	Partitions int
 	Duration   time.Duration
+	NumRecords int
+	Consumers  int
 }
 
 func main() {
@@ -71,6 +73,8 @@ func main() {
 		fs.StringVar(&cfg.Topic, "topic", "bench", "Topic name")
 		fs.IntVar(&cfg.Partitions, "partitions", 6, "Number of partitions")
 		fs.StringVar(&durationStr, "duration", "30s", "Consume duration")
+		fs.IntVar(&cfg.NumRecords, "num-records", 0, "Stop after consuming this many records (0 = unlimited)")
+		fs.IntVar(&cfg.Consumers, "consumers", 1, "Number of parallel consumers")
 		fs.Parse(os.Args[1:])
 
 		var err error
